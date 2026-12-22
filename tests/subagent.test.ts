@@ -1939,7 +1939,7 @@ test("readOnly restricts the child to read-only tools", async () => {
 				const argv = JSON.parse(result.content[0]?.text ?? "[]") as string[];
 				const toolsFlagIndex = argv.indexOf("--tools");
 				assert.notEqual(toolsFlagIndex, -1);
-				assert.equal(argv[toolsFlagIndex + 1], "read,grep,find,ls");
+				assert.equal(argv[toolsFlagIndex + 1], "read,grep,find,ls,bash");
 			} finally {
 				if (originalArgv === undefined) {
 					process.argv.splice(1, 1);

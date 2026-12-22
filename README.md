@@ -109,7 +109,7 @@ Parallel mode is limited to 8 tasks total, with up to 4 running at once. Chain m
 | `tasks` | Parallel | Array of `{ task, agent?, cwd? }` items. |
 | `chain` | Chain | Array of `{ task, agent?, cwd? }` steps, maximum 8. `{previous}` is replaced with the prior step's final output. |
 | `agentScope` | All | `"user"` (default), `"project"`, or `"both"`. The bundled agent is always available. |
-| `readOnly` | All | Defaults to `false`. When `true`, the subagent gets only `read`, `grep`, `find`, and `ls`, so it cannot change files or run commands. |
+| `readOnly` | All | Defaults to `false`. When `true`, the subagent gets only `read`, `grep`, `find`, `ls`, and `bash`, so it cannot use the file-editing tools. Note that `bash` can still modify files, so pair this with a read-only prompt and no write access for the working directory when you need a hard guarantee. |
 | `projectContext` | All | Defaults to `false`. When `true`, the subagent loads project `AGENTS.md` and `CLAUDE.md` files. Keep it `false` for self-contained tasks and put the needed rules in the task text. |
 | `skills` | All | Defaults to `false`. When `true`, the subagent loads discovered and configured skills. Most tasks do not need them; a loaded skill set adds roughly 2.5k tokens to every turn. |
 | `confirmProjectAgents` | All | Defaults to `true`; asks before running project-local agents when UI support exists. In non-interactive runs, project-local agents are blocked unless this is explicitly set to `false`. |

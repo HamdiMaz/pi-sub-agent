@@ -46,7 +46,7 @@ const AGENT_NAME_DESCRIPTION = `Optional agent name. Omit it to use the default 
 // Tools that only read state. A subagent may use these even when the parent
 // session has them disabled, because they cannot change the repository.
 const SAFE_CHILD_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const READ_ONLY_CHILD_TOOLS = ["read", "grep", "find", "ls"];
+const READ_ONLY_CHILD_TOOLS = ["read", "grep", "find", "ls", "bash"];
 // A run that passes this many assistant turns usually costs more than the task
 // is worth. Stop it and let the parent split the work.
 const MAX_SUBAGENT_TURNS = 60;
@@ -857,7 +857,12 @@ const SubagentParams = Type.Object({
 	chain: Type.Optional(Type.Array(ChainItem, { description: "Chain mode task list", minItems: 1, maxItems: MAX_CHAIN_STEPS })),
 	agentScope: Type.Optional(AgentScopeSchema),
 	confirmProjectAgents: Type.Optional(Type.Boolean({ description: "Confirm before running project agents", default: true })),
-	readOnly: Type.Optional(Type.Boolean({ description: "Restrict the subagent to read, grep, find, and ls. Use for review, audit, and investigation tasks.", default: false })),
+	readOnly: Type.Optional(
+		Type.Boolean({
+			description: "Restrict the subagent to read, grep, find, ls, and bash. Prefer for review, audit, and investigation tasks; bash can still modify files.",
+			default: false,
+		}),
+	),
 	projectContext: Type.Optional(Type.Boolean({ description: "Load project AGENTS.md and CLAUDE.md files into the subagent. Default false keeps the prompt small. Put the rules the task needs in the task text, or set this to true.", default: false })),
 	skills: Type.Optional(Type.Boolean({ description: "Load discovered and configured skills into the subagent. Default false keeps the prompt small and cheap. Set true only when the task must follow a named skill.", default: false })),
 	cwd: Type.Optional(Type.String({ description: "Default working directory for single, parallel, and chain modes. Per-task or per-step cwd overrides this default.", minLength: 1 })),
@@ -1062,7 +1067,7 @@ export default function (pi: ExtensionAPI): void {
 			"Write the role into the task text: the goal, the scope, the constraints, the file paths, and the output format. Say 'review only, do not modify files' when the task must not change code.",
 			"Keep the task text short. Put a long brief in a file and pass the path. Very long inline tasks cost more tokens and can break tool-call JSON.",
 			"Tell the subagent to batch independent tool calls in one turn and to combine related shell commands into one bash call.",
-			"Set readOnly: true for review, audit, and investigation tasks. The subagent then gets only read, grep, find, and ls, and cannot change files.",
+			"Set readOnly: true for review, audit, and investigation tasks. The subagent then gets only read, grep, find, ls, and bash, and cannot use the file-editing tools.",
 			`Subagent runs skip project AGENTS.md and CLAUDE.md files by default to keep the prompt small. Put the rules that the task needs into the task text, or set projectContext: true when the task depends on project-wide instructions.`,
 			"Subagent runs also skip skills by default. Set skills: true only when the task must follow a named skill.",
 			`Each subagent run stops after ${MAX_SUBAGENT_TURNS} turns. Split a larger job into smaller tasks instead of raising one long run.`,

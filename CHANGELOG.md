@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- Allowed `bash` for `readOnly` subagent runs, so review and audit tasks can run read-only shell commands without receiving the file-editing tools.
+
 ## v0.2.0
 
 ### Breaking

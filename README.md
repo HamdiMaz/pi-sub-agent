@@ -12,7 +12,8 @@ A Pi package extension that adds a `subagent` tool for delegating work to a Pi s
 - Provides `/sub-agent-settings` to set the model and thinking effort for the subagent in one place.
 - Gives the subagent the read-only search tools `grep`, `find`, and `ls` even when the parent session has them disabled.
 - Adds `readOnly` to keep a review or audit task from changing files, and `projectContext` to opt into project `AGENTS.md` files. Project context is off by default, because a large `AGENTS.md` dominates the cost of every turn.
-- Skips skills in child runs by default. Set `skills: true` only when the task must follow a named skill.
+- Skips skills in child runs by default. Pass skill names or `SKILL.md` paths in `skills: [...]` to advertise only those skills, or set `skills: true` for all skills.
+- Supports `background: true` in interactive/RPC sessions: the call returns job ids immediately and each finished task sends a result message that starts a new turn.
 - Stops a run after 60 turns so one task cannot become a long, expensive session.
 - Streams progress, usage, tool-call summaries, final Markdown output, failure diagnostics, and structured result details.
 - Sends delegated task prompts to child Pi processes over stdin instead of exposing prompt text in process arguments.
@@ -106,12 +107,13 @@ Parallel mode is limited to 8 tasks total, with up to 4 running at once. Chain m
 | --- | --- | --- |
 | `agent` | Single, parallel, chain | Optional agent name. Omit it to use the default `subagent` agent. |
 | `task` | Single | Task text passed to the selected agent. Use with `agent`, or alone. |
-| `tasks` | Parallel | Array of `{ task, agent?, cwd? }` items. |
-| `chain` | Chain | Array of `{ task, agent?, cwd? }` steps, maximum 8. `{previous}` is replaced with the prior step's final output. |
+| `tasks` | Parallel | Array of `{ task, agent?, cwd?, skills? }` items. |
+| `chain` | Chain | Array of `{ task, agent?, cwd?, skills? }` steps, maximum 8. `{previous}` is replaced with the prior step's final output. |
 | `agentScope` | All | `"user"` (default), `"project"`, or `"both"`. The bundled agent is always available. |
 | `readOnly` | All | Defaults to `false`. When `true`, the subagent gets only `read`, `grep`, `find`, `ls`, and `bash`, so it cannot use the file-editing tools. Note that `bash` can still modify files, so pair this with a read-only prompt and no write access for the working directory when you need a hard guarantee. |
 | `projectContext` | All | Defaults to `false`. When `true`, the subagent loads project `AGENTS.md` and `CLAUDE.md` files. Keep it `false` for self-contained tasks and put the needed rules in the task text. |
-| `skills` | All | Defaults to `false`. When `true`, the subagent loads discovered and configured skills. Most tasks do not need them; a loaded skill set adds roughly 2.5k tokens to every turn. |
+| `skills` | All | Defaults to `false`. `true` loads all discovered and configured skills (roughly 2.5k extra tokens per turn). An array loads only the listed skills, given as skill names (found under project or user skills directories) or paths to `SKILL.md` files or skill directories; the child gets those advertised and reads them on demand. A per-task or per-step `skills` value overrides the top-level one. |
+| `background` | All | Defaults to `false`. When `true` in an interactive or RPC session with UI, the call returns job ids immediately. Parallel tasks each send a completion message as they finish; single and chain calls send one when done. Each message uses `deliverAs: "followUp"` with `triggerTurn: true`. Print and JSON runs reject `background: true` because the process exits when the turn ends. Running jobs are aborted on `session_shutdown`. |
 | `confirmProjectAgents` | All | Defaults to `true`; asks before running project-local agents when UI support exists. In non-interactive runs, project-local agents are blocked unless this is explicitly set to `false`. |
 | `cwd` | All | Default working directory override for every subprocess in the call; per-task or per-step `cwd` overrides it. |
 
@@ -141,7 +143,7 @@ Discovery order is bundled extension agents first, then user agents, then projec
 
 Unreadable agent files, missing required `name`/`description` metadata, invalid metadata types, and malformed YAML frontmatter are skipped so one bad agent file does not break discovery.
 
-Subagents run with `--no-context-files` and `--no-skills` by default. Set `projectContext: true` on a call to load the project `AGENTS.md` and `CLAUDE.md` files, and `skills: true` to load skills. A large `AGENTS.md` is re-read on every turn, so it is the largest single cost in a subagent run. Put only the rules that the task needs into the task text when you leave it off.
+Subagents run with `--no-context-files` and `--no-skills` by default. Set `projectContext: true` on a call to load the project `AGENTS.md` and `CLAUDE.md` files. For skills, either set `skills: true` to load all skills, or pass `skills: ["tdd", ".agents/skills/review"]` to load only the named skills or paths; those are forwarded to the child as `--skill <path>` with discovery still disabled, and a missing skill fails the call before spawning. A large `AGENTS.md` is re-read on every turn, so it is the largest single cost in a subagent run. Put only the rules that the task needs into the task text when you leave it off.
 
 ## Bundled agent
 

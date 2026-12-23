@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Added `background: true` for interactive/RPC sessions. The call returns job ids immediately; each finished task injects a `subagent-background` custom message with `deliverAs: "followUp"` and `triggerTurn: true`. Parallel tasks notify per completion; single and chain calls notify at the end. Running jobs are aborted on `session_shutdown`, and print/JSON sessions reject the option.
+
+### Changed
+
+- Extended `skills` to accept an array of skill names or `SKILL.md` paths (for example `skills: ["tdd"]` or `skills: [".agents/skills/review"]`). The child runs with `--no-skills` plus an explicit `--skill <path>` per entry, so it gets only those skills advertised without paying for the whole skill set. Missing skills fail the call before spawning.
+- Allowed `skills` on individual parallel tasks and chain steps to override the top-level `skills` setting.
+
 ## v0.3.0
 
 ### Changed

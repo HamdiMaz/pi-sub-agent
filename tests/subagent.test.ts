@@ -267,6 +267,7 @@ test("registers a Pi-conventional subagent tool and settings command without bun
 							agent?: { description?: unknown; minLength?: unknown };
 							task?: { minLength?: unknown };
 							cwd?: { minLength?: unknown };
+							skills?: { description?: unknown };
 						};
 					};
 				};
@@ -278,6 +279,7 @@ test("registers a Pi-conventional subagent tool and settings command without bun
 							agent?: { description?: unknown; minLength?: unknown };
 							task?: { minLength?: unknown };
 							cwd?: { minLength?: unknown };
+							skills?: { description?: unknown };
 						};
 					};
 				};
@@ -287,6 +289,14 @@ test("registers a Pi-conventional subagent tool and settings command without bun
 					anyOf?: unknown;
 				};
 				confirmProjectAgents?: {
+					default?: unknown;
+				};
+				skills?: {
+					description?: unknown;
+					anyOf?: unknown;
+				};
+				background?: {
+					description?: unknown;
 					default?: unknown;
 				};
 				cwd?: {
@@ -368,6 +378,12 @@ test("registers a Pi-conventional subagent tool and settings command without bun
 	assert.equal(tool.parameters?.properties?.chain?.items?.properties?.agent?.minLength, 1);
 	assert.equal(tool.parameters?.properties?.chain?.items?.properties?.task?.minLength, 1);
 	assert.equal(tool.parameters?.properties?.chain?.items?.properties?.cwd?.minLength, 1);
+	assert.match(String(tool.parameters?.properties?.chain?.items?.properties?.skills?.description), /Overrides the top-level skills/i);
+	assert.match(String(tool.parameters?.properties?.tasks?.items?.properties?.skills?.description), /Overrides the top-level skills/i);
+	assert.match(String(tool.parameters?.properties?.skills?.description), /An array loads only the listed skills/i);
+	assert.ok(Array.isArray(tool.parameters?.properties?.skills?.anyOf));
+	assert.match(String(tool.parameters?.properties?.background?.description), /Requires an interactive\/RPC session/i);
+	assert.equal(tool.parameters?.properties?.background?.default, false);
 
 	const agentScope = tool.parameters?.properties?.agentScope;
 	assert.ok(agentScope);
@@ -1887,6 +1903,448 @@ test("subagents skip project context files and skills by default and load them o
 				const skillsArgv = JSON.parse(withSkills.content[0]?.text ?? "[]") as string[];
 				assert.ok(!skillsArgv.includes("--no-skills"), "skills: true should load skills");
 				assert.ok(skillsArgv.includes("--no-context-files"), "project context stays off when only skills is set");
+			} finally {
+				if (originalArgv === undefined) {
+					process.argv.splice(1, 1);
+				} else {
+					process.argv[1] = originalArgv;
+				}
+			}
+		});
+	});
+});
+
+test("selective skills load named and path skills with --skill and report missing skills", async () => {
+	await withTempDir(async (dir) => {
+		type ToolResult = {
+			content: Array<{ type: "text"; text: string }>;
+			details: { results: Array<{ exitCode: number; messages: Array<{ content: Array<{ text: string }> }> }> };
+		};
+		type ExecutableTool = {
+			execute: (
+				toolCallId: string,
+				params: { task: string; skills?: boolean | string[]; agentScope?: "user" },
+				signal: AbortSignal | undefined,
+				onUpdate: undefined,
+				ctx: { cwd: string; hasUI: false },
+			) => Promise<ToolResult>;
+		};
+
+		const fakePi = join(dir, "fake-pi-skills.mjs");
+		await writeFile(
+			fakePi,
+			`console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify(process.argv.slice(2)) }], stopReason: "end" } }));\n`,
+			"utf8",
+		);
+
+		const tools: Array<{ execute?: unknown }> = [];
+		const pi = {
+			on() {},
+			registerTool(tool: { execute?: unknown }) {
+				tools.push(tool);
+			},
+		};
+		setupExtension(pi as unknown as ExtensionAPI);
+		const tool = tools[0] as ExecutableTool | undefined;
+		assert.ok(tool);
+
+		await withIsolatedPiAgentDir(dir, async () => {
+			const agentDir = process.env.PI_CODING_AGENT_DIR;
+			assert.ok(agentDir);
+			await mkdir(join(dir, ".agents", "skills", "tdd"), { recursive: true });
+			await writeFile(join(dir, ".agents", "skills", "tdd", "SKILL.md"), "---\nname: tdd\ndescription: tdd\n---\n", "utf8");
+			await mkdir(join(dir, ".agents", "skills"), { recursive: true });
+			await writeFile(join(dir, ".agents", "skills", "quick.md"), "---\nname: quick\ndescription: quick\n---\n", "utf8");
+			await mkdir(join(dir, ".pi", "skills", "review"), { recursive: true });
+			await writeFile(join(dir, ".pi", "skills", "review", "SKILL.md"), "---\nname: review\ndescription: review\n---\n", "utf8");
+			await mkdir(join(agentDir, "skills", "user-skill"), { recursive: true });
+			await writeFile(join(agentDir, "skills", "user-skill", "SKILL.md"), "---\nname: user-skill\ndescription: user\n---\n", "utf8");
+
+			const originalArgv = process.argv[1];
+			process.argv[1] = fakePi;
+			try {
+				const named = await tool.execute(
+					"call-1",
+					{ task: "named skills", skills: ["tdd", "quick", "user-skill"], agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				assert.equal(named.details.results[0]?.exitCode, 0);
+				const namedArgv = JSON.parse(named.content[0]?.text ?? "[]") as string[];
+				assert.ok(namedArgv.includes("--no-skills"), "selective skills should disable discovered skills");
+				const skillFlags = namedArgv.flatMap((arg, index) => (arg === "--skill" ? [namedArgv[index + 1]] : []));
+				assert.deepEqual(skillFlags, [
+					join(dir, ".agents", "skills", "tdd"),
+					join(dir, ".agents", "skills", "quick.md"),
+					join(agentDir, "skills", "user-skill"),
+				]);
+
+				const byPath = await tool.execute(
+					"call-2",
+					{ task: "path skill", skills: [".pi/skills/review", ".agents/skills/tdd"], agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				const pathArgv = JSON.parse(byPath.content[0]?.text ?? "[]") as string[];
+				const pathFlags = pathArgv.flatMap((arg, index) => (arg === "--skill" ? [pathArgv[index + 1]] : []));
+				assert.deepEqual(pathFlags, [join(dir, ".pi", "skills", "review"), join(dir, ".agents", "skills", "tdd")]);
+
+				const missing = await tool.execute(
+					"call-3",
+					{ task: "missing skill", skills: ["does-not-exist"], agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				assert.equal(missing.details.results[0]?.exitCode, 1);
+				assert.match(missing.content[0]?.text ?? "", /Skill not found: "does-not-exist"/);
+			} finally {
+				if (originalArgv === undefined) {
+					process.argv.splice(1, 1);
+				} else {
+					process.argv[1] = originalArgv;
+				}
+			}
+		});
+	});
+});
+
+test("per-task and per-step skills override the top-level skills setting", async () => {
+	await withTempDir(async (dir) => {
+		type ToolResult = {
+			content: Array<{ type: "text"; text: string }>;
+			details: { results: Array<{ exitCode: number; messages: Array<{ content: Array<{ text: string }> }> }> };
+		};
+		type ExecutableTool = {
+			execute: (
+				toolCallId: string,
+				params: {
+					task?: string;
+					tasks?: Array<{ task: string; skills?: boolean | string[] }>;
+					chain?: Array<{ task: string; skills?: boolean | string[] }>;
+					skills?: boolean | string[];
+					agentScope?: "user";
+				},
+				signal: AbortSignal | undefined,
+				onUpdate: undefined,
+				ctx: { cwd: string; hasUI: false },
+			) => Promise<ToolResult>;
+		};
+
+		const fakePi = join(dir, "fake-pi-per-task-skills.mjs");
+		await writeFile(
+			fakePi,
+			`console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify(process.argv.slice(2)) }], stopReason: "end" } }));\n`,
+			"utf8",
+		);
+
+		const tools: Array<{ execute?: unknown }> = [];
+		const pi = {
+			on() {},
+			registerTool(tool: { execute?: unknown }) {
+				tools.push(tool);
+			},
+		};
+		setupExtension(pi as unknown as ExtensionAPI);
+		const tool = tools[0] as ExecutableTool | undefined;
+		assert.ok(tool);
+
+		await withIsolatedPiAgentDir(dir, async () => {
+			await mkdir(join(dir, ".agents", "skills", "tdd"), { recursive: true });
+			await writeFile(join(dir, ".agents", "skills", "tdd", "SKILL.md"), "---\nname: tdd\ndescription: tdd\n---\n", "utf8");
+			const skillPath = join(dir, ".agents", "skills", "tdd");
+
+			const originalArgv = process.argv[1];
+			process.argv[1] = fakePi;
+			const argvFor = (result: ToolResult, index: number): string[] =>
+				JSON.parse(result.details.results[index]?.messages[0]?.content[0]?.text ?? "[]") as string[];
+			try {
+				const parallel = await tool.execute(
+					"call-1",
+					{
+						tasks: [
+							{ task: "one", skills: ["tdd"] },
+							{ task: "two", skills: false },
+							{ task: "three" },
+						],
+						skills: true,
+						agentScope: "user",
+					},
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				const oneArgv = argvFor(parallel, 0);
+				assert.ok(oneArgv.includes("--no-skills"));
+				assert.ok(oneArgv.includes("--skill"));
+				assert.equal(oneArgv[oneArgv.indexOf("--skill") + 1], skillPath);
+				const twoArgv = argvFor(parallel, 1);
+				assert.ok(twoArgv.includes("--no-skills"));
+				assert.ok(!twoArgv.includes("--skill"));
+				const threeArgv = argvFor(parallel, 2);
+				assert.ok(!threeArgv.includes("--no-skills"));
+				assert.ok(!threeArgv.includes("--skill"));
+
+				const chain = await tool.execute(
+					"call-2",
+					{
+						chain: [{ task: "first", skills: ["tdd"] }, { task: "second {previous}" }],
+						skills: false,
+						agentScope: "user",
+					},
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				const firstArgv = argvFor(chain, 0);
+				assert.ok(firstArgv.includes("--no-skills"));
+				assert.equal(firstArgv[firstArgv.indexOf("--skill") + 1], skillPath);
+				const secondArgv = argvFor(chain, 1);
+				assert.ok(secondArgv.includes("--no-skills"));
+				assert.ok(!secondArgv.includes("--skill"));
+			} finally {
+				if (originalArgv === undefined) {
+					process.argv.splice(1, 1);
+				} else {
+					process.argv[1] = originalArgv;
+				}
+			}
+		});
+	});
+});
+
+test("background subagents return immediately and deliver per-task completion messages", async () => {
+	await withTempDir(async (dir) => {
+		type BackgroundJob = { id: string; agent: string; task: string; mode: string };
+		type ToolResult = {
+			content: Array<{ type: "text"; text: string }>;
+			details: { results: unknown[]; error?: string; backgroundJobs?: BackgroundJob[] };
+		};
+		type ExecutableTool = {
+			execute: (
+				toolCallId: string,
+				params: {
+					task?: string;
+					tasks?: Array<{ task: string }>;
+					chain?: Array<{ task: string }>;
+					background?: boolean;
+					agentScope?: "user";
+				},
+				signal: AbortSignal | undefined,
+				onUpdate: undefined,
+				ctx: { cwd: string; hasUI: boolean },
+			) => Promise<ToolResult>;
+		};
+
+		const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+		const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				if (predicate()) return;
+				await sleep(10);
+			}
+			assert.fail("Timed out waiting for background notification");
+		};
+
+		const fakePi = join(dir, "fake-pi-background.mjs");
+		await writeFile(
+			fakePi,
+			`let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  setTimeout(() => {
+    console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "echo:" + input.trim() }], stopReason: "end" } }));
+  }, 100);
+});
+`,
+			"utf8",
+		);
+
+		const messages: Array<{ message: Record<string, unknown>; options: Record<string, unknown> | undefined }> = [];
+		const tools: Array<{ execute?: unknown }> = [];
+		const pi = {
+			on() {},
+			registerTool(tool: { execute?: unknown }) {
+				tools.push(tool);
+			},
+			sendMessage(message: Record<string, unknown>, options?: Record<string, unknown>) {
+				messages.push({ message, options });
+			},
+		};
+		setupExtension(pi as unknown as ExtensionAPI);
+		const tool = tools[0] as ExecutableTool | undefined;
+		assert.ok(tool);
+
+		await withIsolatedPiAgentDir(dir, async () => {
+			const originalArgv = process.argv[1];
+			process.argv[1] = fakePi;
+			try {
+				const rejected = await tool.execute(
+					"call-0",
+					{ task: "nope", background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: false },
+				);
+				assert.match(rejected.content[0]?.text ?? "", /requires an interactive or RPC session/i);
+				assert.equal(rejected.details.results.length, 0);
+				assert.equal(messages.length, 0);
+
+				const single = await tool.execute(
+					"call-1",
+					{ task: "bg single", background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: true },
+				);
+				assert.match(single.content[0]?.text ?? "", /Background subagent subagent-1 started/i);
+				assert.equal(single.details.backgroundJobs?.[0]?.id, "subagent-1");
+				assert.equal(messages.length, 0, "background call should return before completion");
+				await waitFor(() => messages.length >= 1);
+				const singleMessage = messages[0];
+				assert.ok(singleMessage);
+				assert.equal(singleMessage.message.customType, "subagent-background");
+				assert.deepEqual(singleMessage.options, { deliverAs: "followUp", triggerTurn: true });
+				assert.match(String(singleMessage.message.content), /subagent-1 completed/i);
+				assert.match(String(singleMessage.message.content), /echo:Task: bg single/);
+
+				const parallel = await tool.execute(
+					"call-2",
+					{ tasks: [{ task: "alpha" }, { task: "beta" }], background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: true },
+				);
+				const parallelText = parallel.content[0]?.text ?? "";
+				assert.match(parallelText, /subagent-2/);
+				assert.match(parallelText, /subagent-3/);
+				await waitFor(() => messages.length >= 3);
+				const parallelMessages = messages.slice(1, 3);
+				const parallelContents = parallelMessages.map((entry) => String(entry.message.content)).join("\n");
+				assert.match(parallelContents, /echo:Task: alpha/);
+				assert.match(parallelContents, /echo:Task: beta/);
+				const parallelJobIds = parallelMessages
+					.map((entry) => (entry.message.details as { jobId?: string } | undefined)?.jobId)
+					.sort();
+				assert.deepEqual(parallelJobIds, ["subagent-2", "subagent-3"]);
+
+				const chain = await tool.execute(
+					"call-3",
+					{ chain: [{ task: "first step" }, { task: "second {previous}" }], background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: true },
+				);
+				assert.match(chain.content[0]?.text ?? "", /subagent-4 started \(chain: 2 steps/i);
+				await waitFor(() => messages.length >= 4);
+				assert.equal(messages.length, 4, "a background chain should send one completion message");
+				const chainMessage = messages[3];
+				assert.ok(chainMessage);
+				assert.match(String(chainMessage.message.content), /subagent-4 completed/i);
+				assert.match(String(chainMessage.message.content), /echo:Task: second echo:Task: first step/);
+			} finally {
+				if (originalArgv === undefined) {
+					process.argv.splice(1, 1);
+				} else {
+					process.argv[1] = originalArgv;
+				}
+			}
+		});
+	});
+});
+
+test("background subagents abort on session shutdown and resume after session_start", async () => {
+	await withTempDir(async (dir) => {
+		type ExecutableTool = {
+			execute: (
+				toolCallId: string,
+				params: { task: string; background?: boolean; agentScope?: "user" },
+				signal: AbortSignal | undefined,
+				onUpdate: undefined,
+				ctx: { cwd: string; hasUI: boolean },
+			) => Promise<{ content: Array<{ type: "text"; text: string }> }>;
+		};
+		type EventHandler = (...args: unknown[]) => unknown;
+
+		const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+		const waitFor = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				if (predicate()) return;
+				await sleep(10);
+			}
+			assert.fail("Timed out waiting for background notification");
+		};
+
+		const fakePi = join(dir, "fake-pi-background-shutdown.mjs");
+		await writeFile(
+			fakePi,
+			`let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  setTimeout(() => {
+    console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "echo:" + input.trim() }], stopReason: "end" } }));
+  }, 100);
+});
+`,
+			"utf8",
+		);
+
+		const messages: Array<Record<string, unknown>> = [];
+		const handlers = new Map<string, EventHandler[]>();
+		const tools: Array<{ execute?: unknown }> = [];
+		const pi = {
+			on(event: string, handler: EventHandler) {
+				const list = handlers.get(event) ?? [];
+				list.push(handler);
+				handlers.set(event, list);
+			},
+			registerTool(tool: { execute?: unknown }) {
+				tools.push(tool);
+			},
+			sendMessage(message: Record<string, unknown>) {
+				messages.push(message);
+			},
+		};
+		setupExtension(pi as unknown as ExtensionAPI);
+		const tool = tools[0] as ExecutableTool | undefined;
+		assert.ok(tool);
+
+		await withIsolatedPiAgentDir(dir, async () => {
+			const originalArgv = process.argv[1];
+			process.argv[1] = fakePi;
+			try {
+				const started = await tool.execute(
+					"call-1",
+					{ task: "will abort", background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: true },
+				);
+				assert.match(started.content[0]?.text ?? "", /started/i);
+				for (const handler of handlers.get("session_shutdown") ?? []) {
+					handler({ reason: "quit" }, { cwd: dir, hasUI: true });
+				}
+				await sleep(150);
+				assert.equal(messages.length, 0, "shutdown should suppress background completion messages");
+
+				for (const handler of handlers.get("session_start") ?? []) {
+					handler({ reason: "startup" }, { cwd: dir, hasUI: true });
+				}
+				const restarted = await tool.execute(
+					"call-2",
+					{ task: "after restart", background: true, agentScope: "user" },
+					undefined,
+					undefined,
+					{ cwd: dir, hasUI: true },
+				);
+				assert.match(restarted.content[0]?.text ?? "", /started/i);
+				await waitFor(() => messages.length >= 1);
+				assert.match(String(messages[0]?.content), /echo:Task: after restart/);
 			} finally {
 				if (originalArgv === undefined) {
 					process.argv.splice(1, 1);

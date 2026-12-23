@@ -99,12 +99,20 @@ interface SingleResult {
 	step?: number;
 }
 
+interface BackgroundJobInfo {
+	id: string;
+	agent: string;
+	task: string;
+	mode: "single" | "parallel" | "chain";
+}
+
 interface SubagentDetails {
 	mode: "single" | "parallel" | "chain";
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
 	results: SingleResult[];
 	error?: string;
+	backgroundJobs?: BackgroundJobInfo[];
 }
 
 type OnUpdateCallback = (partial: { content: Array<{ type: "text"; text: string }>; details: SubagentDetails }) => void;
@@ -322,6 +330,80 @@ function resolveSubagentCwd(defaultCwd: string, cwd: string | undefined): string
 	return isAbsolute(normalized) ? normalized : resolve(defaultCwd, normalized);
 }
 
+type SubagentSkills = boolean | string[];
+
+function expandSkillHomePath(entry: string): string {
+	if (entry === "~") return os.homedir();
+	if (entry.startsWith("~/") || entry.startsWith("~\\")) return join(os.homedir(), entry.slice(2));
+	return entry;
+}
+
+function isPathLikeSkillEntry(entry: string): boolean {
+	return entry.startsWith("~") || entry.startsWith(".") || entry.includes("/") || entry.includes("\\") || isAbsolute(entry);
+}
+
+function getSkillSearchRoots(cwd: string): string[] {
+	const roots: string[] = [];
+	const seen = new Set<string>();
+	const addRoot = (root: string): void => {
+		if (seen.has(root)) return;
+		seen.add(root);
+		roots.push(root);
+	};
+	let current = resolve(cwd);
+	while (true) {
+		addRoot(join(current, ".agents", "skills"));
+		addRoot(join(current, ".pi", "skills"));
+		if (fs.existsSync(join(current, ".git"))) break;
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	addRoot(join(getAgentDir(), "skills"));
+	addRoot(join(os.homedir(), ".agents", "skills"));
+	return roots;
+}
+
+function resolveSkillPaths(entries: readonly string[], cwd: string): { paths: string[]; error?: string } {
+	const paths: string[] = [];
+	const seen = new Set<string>();
+	const searchRoots = getSkillSearchRoots(cwd);
+	for (const rawEntry of entries) {
+		const entry = rawEntry.trim();
+		if (!entry) continue;
+		let resolvedPath: string | undefined;
+		if (isPathLikeSkillEntry(entry)) {
+			const expanded = expandSkillHomePath(entry);
+			const candidate = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+			if (fs.existsSync(candidate)) resolvedPath = candidate;
+		} else {
+			for (const root of searchRoots) {
+				const directoryCandidate = join(root, entry);
+				if (fs.existsSync(join(directoryCandidate, "SKILL.md"))) {
+					resolvedPath = directoryCandidate;
+					break;
+				}
+				const fileCandidate = `${directoryCandidate}.md`;
+				if (fs.existsSync(fileCandidate)) {
+					resolvedPath = fileCandidate;
+					break;
+				}
+			}
+		}
+		if (!resolvedPath) {
+			return {
+				paths,
+				error: `Skill not found: "${entry}". Pass a path to a SKILL.md file or skill directory, or a skill name discoverable from the working directory or user skills directories.`,
+			};
+		}
+		if (!seen.has(resolvedPath)) {
+			seen.add(resolvedPath);
+			paths.push(resolvedPath);
+		}
+	}
+	return { paths };
+}
+
 function getInvalidSubagentCwdReason(cwd: string): string | undefined {
 	try {
 		const stats = fs.statSync(cwd);
@@ -481,6 +563,23 @@ function formatFailureOutput(result: SingleResult): string {
 	return `Subagent exited with code ${result.exitCode}.`;
 }
 
+function formatBackgroundTaskCompletion(
+	jobId: string,
+	label: string,
+	agent: string,
+	task: string,
+	result: SingleResult,
+): string {
+	const failed = isTaskError(result);
+	const status = failed ? "failed" : "completed";
+	let content = `Background subagent ${jobId} ${status} (${label}, agent: ${agent}).\nTask: ${makePlaceholder(task)}`;
+	const output = failed ? formatFailureOutput(result) : collectFinalOutput(result.messages) || "(no output)";
+	content += `\n\n${truncateForToolContent(output)}`;
+	const usage = formatUsageStats(result.usage, result.model);
+	if (usage) content += `\n\nUsage: ${usage}`;
+	return content;
+}
+
 function formatParallelToolContent(results: SingleResult[]): string {
 	const succeeded = results.filter((result) => !isTaskError(result)).length;
 	const sections = [`Parallel tasks: ${succeeded}/${results.length} succeeded`];
@@ -557,7 +656,7 @@ interface RunSingleAgentOptions {
 	makeDetails: (results: SingleResult[]) => SubagentDetails;
 	readOnly: boolean;
 	projectContext: boolean;
-	skills: boolean;
+	skills: SubagentSkills;
 }
 
 async function runSingleAgent(options: RunSingleAgentOptions): Promise<SingleResult> {
@@ -604,7 +703,8 @@ async function runSingleAgent(options: RunSingleAgentOptions): Promise<SingleRes
 	if (!projectContext) {
 		args.push("--no-context-files");
 	}
-	if (!skills) {
+	const loadAllSkills = skills === true;
+	if (!loadAllSkills) {
 		args.push("--no-skills");
 	}
 	const stdinPrompt = `Task: ${task}`;
@@ -661,6 +761,19 @@ async function runSingleAgent(options: RunSingleAgentOptions): Promise<SingleRes
 			result.stderr = diagnostic;
 			result.errorMessage = diagnostic;
 			return result;
+		}
+
+		if (Array.isArray(skills) && skills.length > 0) {
+			const resolvedSkills = resolveSkillPaths(skills, childCwd);
+			if (resolvedSkills.error) {
+				result.exitCode = 1;
+				result.stderr = resolvedSkills.error;
+				result.errorMessage = resolvedSkills.error;
+				return result;
+			}
+			for (const skillPath of resolvedSkills.paths) {
+				args.push("--skill", skillPath);
+			}
 		}
 
 		if (agent.systemPrompt.trim()) {
@@ -830,10 +943,20 @@ async function runSingleAgent(options: RunSingleAgentOptions): Promise<SingleRes
 	return result;
 }
 
+const SKILLS_DESCRIPTION =
+	"Skills for the subagent. Default false skips all skills. true loads all discovered and configured skills, which costs roughly 2.5k tokens per turn. An array loads only the listed skills, given as skill names or paths to SKILL.md files or skill directories.";
+const TASK_SKILLS_DESCRIPTION =
+	"Overrides the top-level skills setting for this task: false skips skills, true loads all skills, or an array loads only the listed skill names or paths.";
+
+function skillsSchema(description: string) {
+	return Type.Union([Type.Boolean(), Type.Array(Type.String({ minLength: 1 }))], { description });
+}
+
 const TaskItem = Type.Object({
 	agent: Type.Optional(Type.String({ description: AGENT_NAME_DESCRIPTION, minLength: 1 })),
 	task: Type.String({ description: "Task to delegate", minLength: 1 }),
 	cwd: Type.Optional(Type.String({ description: "Working directory override for this task", minLength: 1 })),
+	skills: Type.Optional(skillsSchema(TASK_SKILLS_DESCRIPTION)),
 });
 
 const ChainItem = Type.Object({
@@ -843,6 +966,7 @@ const ChainItem = Type.Object({
 		minLength: 1,
 	}),
 	cwd: Type.Optional(Type.String({ description: "Working directory override for this task", minLength: 1 })),
+	skills: Type.Optional(skillsSchema(TASK_SKILLS_DESCRIPTION)),
 });
 
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
@@ -864,7 +988,14 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	projectContext: Type.Optional(Type.Boolean({ description: "Load project AGENTS.md and CLAUDE.md files into the subagent. Default false keeps the prompt small. Put the rules the task needs in the task text, or set this to true.", default: false })),
-	skills: Type.Optional(Type.Boolean({ description: "Load discovered and configured skills into the subagent. Default false keeps the prompt small and cheap. Set true only when the task must follow a named skill.", default: false })),
+	skills: Type.Optional(skillsSchema(SKILLS_DESCRIPTION)),
+	background: Type.Optional(
+		Type.Boolean({
+			description:
+				"Run in the background and return immediately. Each finished task sends a result message that starts a new turn. Requires an interactive/RPC session with UI; print and JSON runs reject it.",
+			default: false,
+		}),
+	),
 	cwd: Type.Optional(Type.String({ description: "Default working directory for single, parallel, and chain modes. Per-task or per-step cwd overrides this default.", minLength: 1 })),
 });
 
@@ -896,6 +1027,43 @@ function isAgentThinkingLevel(value: string): value is AgentThinkingLevel {
 }
 
 export default function (pi: ExtensionAPI): void {
+	let backgroundJobCounter = 0;
+	let sessionDisposed = false;
+	const activeBackgroundControllers = new Set<AbortController>();
+
+	const nextBackgroundJobId = (): string => {
+		backgroundJobCounter += 1;
+		return `subagent-${backgroundJobCounter}`;
+	};
+
+	const sendBackgroundMessage = (content: string, details: Record<string, unknown>): void => {
+		if (sessionDisposed) return;
+		if (typeof pi.sendMessage !== "function") return;
+		try {
+			pi.sendMessage(
+				{
+					customType: "subagent-background",
+					content,
+					display: true,
+					details,
+				},
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+		} catch {
+			// The session may already be torn down; background results are best-effort.
+		}
+	};
+
+	pi.on("session_start", () => {
+		sessionDisposed = false;
+	});
+
+	pi.on("session_shutdown", () => {
+		sessionDisposed = true;
+		for (const controller of activeBackgroundControllers) controller.abort();
+		activeBackgroundControllers.clear();
+	});
+
 	if (typeof pi.registerCommand === "function") pi.registerCommand("sub-agent-settings", {
 		description: "Configure sub-agent models and thinking effort",
 		handler: async (_args, ctx) => {
@@ -1056,6 +1224,7 @@ export default function (pi: ExtensionAPI): void {
 			"Delegate a task to a subagent with an isolated context window.",
 			`One general-purpose agent is bundled: "${DEFAULT_AGENT_NAME}". It is the default when agent is omitted. Write the role into the task text (for example "review only", "implement", or "investigate").`,
 			`Supports single, parallel, and chain flows; parallel mode is capped at ${MAX_PARALLEL_TASKS} tasks and chain mode at ${MAX_CHAIN_STEPS} steps.`,
+			`Set background: true in interactive/RPC sessions to return job ids immediately and receive each result later as a message.`,
 			`LLM-facing output is truncated per included subagent output to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; full structured details remain available for rendering.`,
 			"Nested subagent calls are disabled to avoid runaway recursive delegation.",
 			`User agents are used by default from ~/.pi/agent/agents. Use agentScope "project" or "both" to include trusted project-local agents from .pi/agents.`,
@@ -1069,7 +1238,8 @@ export default function (pi: ExtensionAPI): void {
 			"Tell the subagent to batch independent tool calls in one turn and to combine related shell commands into one bash call.",
 			"Set readOnly: true for review, audit, and investigation tasks. The subagent then gets only read, grep, find, ls, and bash, and cannot use the file-editing tools.",
 			`Subagent runs skip project AGENTS.md and CLAUDE.md files by default to keep the prompt small. Put the rules that the task needs into the task text, or set projectContext: true when the task depends on project-wide instructions.`,
-			"Subagent runs also skip skills by default. Set skills: true only when the task must follow a named skill.",
+			"Subagent runs also skip skills by default. Set skills: true to load all skills, or pass skill names or SKILL.md paths in skills: [...] to load only those skills.",
+			"Subagents block the current turn unless background: true. With background: true the call returns job ids immediately and each completed task sends a result message that starts a new turn; it requires an interactive/RPC session with UI, while print and JSON runs reject it.",
 			`Each subagent run stops after ${MAX_SUBAGENT_TURNS} turns. Split a larger job into smaller tasks instead of raising one long run.`,
 			"Prefer one well-scoped subagent call over many small calls. Each call pays its own prompt and start-up cost.",
 			`Keep subagent parallel task lists to ${MAX_PARALLEL_TASKS} tasks or fewer and chain step lists to ${MAX_CHAIN_STEPS} steps or fewer.`,
@@ -1083,7 +1253,8 @@ export default function (pi: ExtensionAPI): void {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const readOnly = params.readOnly === true;
 			const projectContext = params.projectContext === true;
-			const skills = params.skills === true;
+			const background = params.background === true;
+			const skills: SubagentSkills = params.skills ?? false;
 			const parentActiveTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
 			const parentThinkingLevel = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : "off";
 			const parentThinkingSuffix = parentThinkingLevel && parentThinkingLevel !== "off" ? `:${parentThinkingLevel}` : "";
@@ -1134,6 +1305,23 @@ export default function (pi: ExtensionAPI): void {
 				};
 			}
 			const childSubagentDepth = currentDepth + 1;
+
+			if (background) {
+				if (!ctx.hasUI) {
+					const error = "background: true requires an interactive or RPC session with UI; print and JSON runs exit when the turn ends. Use parallel mode instead.";
+					return {
+						content: [{ type: "text", text: error }],
+						details: makeDetails(selectedMode)([], error),
+					};
+				}
+				if (typeof pi.sendMessage !== "function") {
+					const error = "background: true is not supported by this host because it cannot inject messages.";
+					return {
+						content: [{ type: "text", text: error }],
+						details: makeDetails(selectedMode)([], error),
+					};
+				}
+			}
 
 			if ((agentScope === "project" || agentScope === "both") && params.confirmProjectAgents !== false) {
 				const names = new Set<string>();
@@ -1186,6 +1374,74 @@ export default function (pi: ExtensionAPI): void {
 						details: makeDetails("chain")([], error),
 					};
 				}
+				if (background) {
+					const chain = params.chain;
+					const jobId = nextBackgroundJobId();
+					const agentLabel = chain.map((step) => resolveAgentName(step.agent)).join(" -> ");
+					const controller = new AbortController();
+					activeBackgroundControllers.add(controller);
+					void (async () => {
+						try {
+							const results: SingleResult[] = [];
+							let previous = "";
+							for (let i = 0; i < chain.length; i++) {
+								if (sessionDisposed) return;
+								const step = chain[i];
+								if (!step) continue;
+								const task = step.task.replace(/\{previous\}/g, previous);
+								const result = await runSingleAgent({
+									defaultCwd: ctx.cwd,
+									agents,
+									agentName: resolveAgentName(step.agent),
+									task,
+									cwd: step.cwd ?? params.cwd,
+									fallbackModel: parentModel,
+									parentActiveTools,
+									childSubagentDepth,
+									step: i + 1,
+									signal: controller.signal,
+									onUpdate: undefined,
+									makeDetails: makeDetails("chain"),
+									readOnly,
+									projectContext,
+									skills: step.skills ?? skills,
+								});
+								results.push(result);
+								if (isTaskError(result)) {
+									sendBackgroundMessage(
+										formatBackgroundTaskCompletion(jobId, `chain step ${i + 1}/${chain.length}`, result.agent, task, result),
+										{ jobId, mode: "chain", status: "failed", step: i + 1, results: results.map(snapshotResult) },
+									);
+									return;
+								}
+								previous = collectFinalOutput(result.messages);
+							}
+							const last = results.at(-1);
+							if (last) {
+								sendBackgroundMessage(
+									formatBackgroundTaskCompletion(jobId, `chain (${results.length} steps)`, last.agent, last.task, last),
+									{ jobId, mode: "chain", status: "completed", results: results.map(snapshotResult) },
+								);
+							}
+						} catch {
+							// runSingleAgent reports its own failures; ignore teardown races.
+						} finally {
+							activeBackgroundControllers.delete(controller);
+						}
+					})();
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Background subagent ${jobId} started (chain: ${chain.length} steps, ${agentLabel}). You will receive one message when the chain finishes; continue other work or end your turn.`,
+							},
+						],
+						details: {
+							...makeDetails("chain")([]),
+							backgroundJobs: [{ id: jobId, agent: agentLabel, task: chain[0]?.task ?? "", mode: "chain" }],
+						},
+					};
+				}
 
 				const results: SingleResult[] = [];
 				let previous = "";
@@ -1222,7 +1478,7 @@ export default function (pi: ExtensionAPI): void {
 						makeDetails: makeDetails("chain"),
 						readOnly,
 						projectContext,
-						skills,
+						skills: step.skills ?? skills,
 					});
 					results.push(result);
 					if (isTaskError(result)) {
@@ -1258,6 +1514,61 @@ export default function (pi: ExtensionAPI): void {
 							{ type: "text", text: error },
 						],
 						details: makeDetails("parallel")([], error),
+					};
+				}
+				if (background) {
+					const tasks = params.tasks;
+					const jobs: BackgroundJobInfo[] = tasks.map((task) => ({
+						id: nextBackgroundJobId(),
+						agent: resolveAgentName(task.agent),
+						task: task.task,
+						mode: "parallel",
+					}));
+					const controller = new AbortController();
+					activeBackgroundControllers.add(controller);
+					void (async () => {
+						try {
+							await mapWithConcurrencyLimit(tasks, MAX_CONCURRENCY, async (task, index) => {
+								if (sessionDisposed) return;
+								const job = jobs[index];
+								if (!job) return;
+								const result = await runSingleAgent({
+									defaultCwd: ctx.cwd,
+									agents,
+									agentName: job.agent,
+									task: task.task,
+									cwd: task.cwd ?? params.cwd,
+									fallbackModel: parentModel,
+									parentActiveTools,
+									childSubagentDepth,
+									step: undefined,
+									signal: controller.signal,
+									onUpdate: undefined,
+									makeDetails: makeDetails("parallel"),
+									readOnly,
+									projectContext,
+									skills: task.skills ?? skills,
+								});
+								sendBackgroundMessage(
+									formatBackgroundTaskCompletion(job.id, `parallel task ${index + 1}/${tasks.length}`, job.agent, task.task, result),
+									{ jobId: job.id, mode: "parallel", agent: job.agent, task: task.task, result: snapshotResult(result) },
+								);
+							});
+						} catch {
+							// runSingleAgent reports its own failures; ignore teardown races.
+						} finally {
+							activeBackgroundControllers.delete(controller);
+						}
+					})();
+					const lines = jobs.map((job) => `- ${job.id} (${job.agent}): ${makePlaceholder(job.task)}`);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Background parallel call started with ${jobs.length} job${jobs.length === 1 ? "" : "s"}:\n${lines.join("\n")}\nYou will receive one message per completed task; each message starts a new turn.`,
+							},
+						],
+						details: { ...makeDetails("parallel")([]), backgroundJobs: jobs },
 					};
 				}
 
@@ -1297,7 +1608,7 @@ export default function (pi: ExtensionAPI): void {
 						makeDetails: makeDetails("parallel"),
 						readOnly,
 						projectContext,
-						skills,
+						skills: task.skills ?? skills,
 					});
 					live[index] = result;
 					return result;
@@ -1315,6 +1626,54 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			if (hasTask && params.task) {
+				if (background) {
+					const task = params.task;
+					const jobId = nextBackgroundJobId();
+					const agentName = resolveAgentName(params.agent);
+					const controller = new AbortController();
+					activeBackgroundControllers.add(controller);
+					void (async () => {
+						try {
+							const result = await runSingleAgent({
+								defaultCwd: ctx.cwd,
+								agents,
+								agentName,
+								task,
+								cwd: params.cwd,
+								fallbackModel: parentModel,
+								parentActiveTools,
+								childSubagentDepth,
+								step: undefined,
+								signal: controller.signal,
+								onUpdate: undefined,
+								makeDetails: makeDetails("single"),
+								readOnly,
+								projectContext,
+								skills,
+							});
+							sendBackgroundMessage(
+								formatBackgroundTaskCompletion(jobId, "single", agentName, task, result),
+								{ jobId, mode: "single", agent: agentName, task, result: snapshotResult(result) },
+							);
+						} catch {
+							// runSingleAgent reports its own failures; ignore teardown races.
+						} finally {
+							activeBackgroundControllers.delete(controller);
+						}
+					})();
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Background subagent ${jobId} started (${agentName}). Task: ${makePlaceholder(task)}. You will receive a message when it finishes; continue other work or end your turn.`,
+							},
+						],
+						details: {
+							...makeDetails("single")([]),
+							backgroundJobs: [{ id: jobId, agent: agentName, task, mode: "single" }],
+						},
+					};
+				}
 				const result = await runSingleAgent({
 					defaultCwd: ctx.cwd,
 					agents,

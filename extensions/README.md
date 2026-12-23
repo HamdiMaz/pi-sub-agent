@@ -26,18 +26,21 @@ Each subagent runs `pi --mode json -p --no-session` with the selected agent's sy
 | Field | Applies to | Notes |
 | --- | --- | --- |
 | `agent` + `task` | Single | Run one named agent with one task. `agent` is optional. |
-| `tasks` | Parallel | Array of `{ task, agent?, cwd? }`; maximum 8 tasks and 4 concurrent subprocesses. |
-| `chain` | Chain | Array of `{ task, agent?, cwd? }`, maximum 8; `{previous}` is replaced with prior output. |
+| `tasks` | Parallel | Array of `{ task, agent?, cwd?, skills? }`; maximum 8 tasks and 4 concurrent subprocesses. |
+| `chain` | Chain | Array of `{ task, agent?, cwd?, skills? }`, maximum 8; `{previous}` is replaced with prior output. |
 | `agentScope` | All | `"user"` by default; use `"project"` or `"both"` only for trusted repositories. |
 | `readOnly` | All | Defaults to `false`. `true` gives the child only `read`, `grep`, `find`, and `ls`. |
 | `projectContext` | All | Defaults to `false`. `true` loads project `AGENTS.md` and `CLAUDE.md` files into the child. |
-| `skills` | All | Defaults to `false`. `true` loads discovered and configured skills into the child. |
+| `skills` | All | Defaults to `false` (skip skills). `true` loads all discovered and configured skills into the child. An array loads only the listed skills, given as names or paths to `SKILL.md` files or skill directories. Per-task or per-step `skills` override the top-level value. |
+| `background` | All | Defaults to `false`. `true` returns job ids immediately and sends completion messages that start new turns. Requires an interactive/RPC session with UI; print and JSON runs reject it. Parallel tasks notify independently; single and chain calls send one message at the end. |
 | `confirmProjectAgents` | All | Defaults to `true`; prompts when UI is available and blocks project-local agents in non-interactive runs unless explicitly set to `false`. |
 | `cwd` | All | Default working directory override for every subprocess in the call; per-task or per-step `cwd` overrides it. |
 
 `cwd` overrides on single calls, top-level parallel/chain calls, or individual parallel/chain tasks are resolved relative to the parent Pi working directory. A leading `@` is stripped so file-reference-style paths such as `@packages/app` work as expected.
 
-Child runs use `--no-context-files` and `--no-skills` unless the call sets `projectContext: true` or `skills: true`. Each run stops after 60 assistant turns and returns `stopReason: "turn_limit"`, so one task cannot become a very long and expensive run.
+Child runs use `--no-context-files` and `--no-skills` unless the call sets `projectContext: true` or `skills: true`. When `skills` is an array, the child still gets `--no-skills` plus an explicit `--skill <path>` for each resolved entry. Each run stops after 60 assistant turns and returns `stopReason: "turn_limit"`, so one task cannot become a very long and expensive run.
+
+With `background: true`, the tool returns a "started" acknowledgment with job ids. Finished tasks are injected with `pi.sendMessage()` as `subagent-background` custom messages (`followUp` delivery, `triggerTurn: true`), so the parent can keep working and receive results incrementally. Background runs are not tied to the tool call's abort signal; they are aborted when `session_shutdown` fires, and completion messages are suppressed after teardown. Print and JSON sessions reject `background: true`.
 
 ## Delegation best practices
 
@@ -77,7 +80,7 @@ System prompt for the agent goes here.
 - `name` and `description` are required.
 - `tools` is optional and can be a comma-separated string or YAML list. Omit it to inherit the parent Pi session's active tools; specify it to narrow those tools for that agent. The `subagent` tool is always removed from the child allowlist to avoid recursive delegation. Agent tool lists cannot enable disabled write, edit, or shell tools, but the read-only tools `read`, `grep`, `find`, and `ls` are always allowed. A call with `readOnly: true` overrides the list with those four tools.
 - Project context files are skipped by default. Set `projectContext: true` on the call to load them.
-- Skills are skipped by default. Set `skills: true` on the call to load them.
+- Skills are skipped by default. Set `skills: true` on the call to load all discovered and configured skills, or pass skill names or `SKILL.md` paths in `skills: [...]` to load only those. Parallel tasks and chain steps can set their own `skills` value to override the top-level one.
 - `model` and `thinking` are optional and inherit independently. An agent with a custom `model` but no `thinking` still uses the parent Pi session's thinking level. Set `thinking: off` to explicitly disable inherited reasoning effort for that sub-agent. Legacy `model: provider/model-id:high` values are parsed as a model plus thinking setting.
 - Agent files with unreadable content, missing required metadata, invalid metadata types, or malformed YAML frontmatter are skipped.
 

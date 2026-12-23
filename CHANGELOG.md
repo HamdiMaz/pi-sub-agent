@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.4.0
+
 ### Added
 
 - Added `background: true` for interactive/RPC sessions. The call returns job ids immediately; each finished task injects a `subagent-background` custom message with `deliverAs: "followUp"` and `triggerTurn: true`. Parallel tasks notify per completion; single and chain calls notify at the end. Running jobs are aborted on `session_shutdown`, and print/JSON sessions reject the option.
